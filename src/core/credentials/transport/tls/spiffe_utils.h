@@ -111,11 +111,15 @@ class SpiffeBundle final {
   }
 
  private:
+  struct X509StackDeleter {
+    void operator()(STACK_OF(X509)* stack) const;
+  };
+
   // Constructs the `root_stack_` OpenSSL representation of the roots.
   absl::Status CreateX509Stack();
 
   std::vector<std::string> roots_;
-  std::unique_ptr<STACK_OF(X509)*> root_stack_;
+  std::unique_ptr<STACK_OF(X509), X509StackDeleter> root_stack_;
 };
 
 // A map of SPIFFE bundles keyed to trust domains. This functions as a map of a

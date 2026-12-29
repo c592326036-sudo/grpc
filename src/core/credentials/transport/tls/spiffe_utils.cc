@@ -214,7 +214,13 @@ void SpiffeBundleKey::JsonPostLoad(const Json& json, const JsonArgs& args,
       if (!certs.ok()) {
         errors->AddError(certs.status().ToString());
       } else {
-        root_ = std::move((*x5c)[0]);
+        if (certs->size() != 1) {
+          errors->AddError(absl::StrCat(
+              "x5c[0] must contain exactly 1 certificate, got ",
+              certs->size()));
+        } else {
+          root_ = std::move((*x5c)[0]);
+        }
         for (X509* cert : *certs) {
           X509_free(cert);
         }
@@ -247,24 +253,25 @@ void SpiffeBundle::JsonPostLoad(const Json& json, const JsonArgs& args,
   }
 }
 
-SpiffeBundle::~SpiffeBundle() {
-  if (root_stack_ != nullptr) {
-    sk_X509_pop_free(*root_stack_, X509_free);
-  }
+void SpiffeBundle::X509StackDeleter::operator()(STACK_OF(X509)* stack) const {
+  sk_X509_pop_free(stack, X509_free);
 }
+
+SpiffeBundle::~SpiffeBundle() = default;
 
 SpiffeBundle::SpiffeBundle(const SpiffeBundle& other) {
   roots_ = other.roots_;
   if (other.root_stack_ != nullptr) {
-    root_stack_ =
-        std::make_unique<STACK_OF(X509)*>(sk_X509_dup(*other.root_stack_));
-    for (size_t i = 0; i < sk_X509_num(*root_stack_); i++) {
-      X509* x = sk_X509_value(*root_stack_, i);
+    root_stack_.reset(sk_X509_dup(other.root_stack_.get()));
+    if (root_stack_ != nullptr) {
+      for (size_t i = 0; i < sk_X509_num(root_stack_.get()); i++) {
+        X509* x = sk_X509_value(root_stack_.get(), i);
 #if OPENSSL_VERSION_NUMBER >= 0x10100000L
-      CHECK(X509_up_ref(x));
+        CHECK(X509_up_ref(x));
 #else
-      CRYPTO_add(&x->references, 1, CRYPTO_LOCK_X509);
+        CRYPTO_add(&x->references, 1, CRYPTO_LOCK_X509);
 #endif
+      }
     }
   }
 }
@@ -272,16 +279,18 @@ SpiffeBundle::SpiffeBundle(const SpiffeBundle& other) {
 SpiffeBundle& SpiffeBundle::operator=(const SpiffeBundle& other) {
   if (this != &other) {
     roots_ = other.roots_;
+    root_stack_.reset();
     if (other.root_stack_ != nullptr) {
-      root_stack_ =
-          std::make_unique<STACK_OF(X509)*>(sk_X509_dup(*other.root_stack_));
-      for (size_t i = 0; i < sk_X509_num(*root_stack_); i++) {
-        X509* x = sk_X509_value(*root_stack_, i);
+      root_stack_.reset(sk_X509_dup(other.root_stack_.get()));
+      if (root_stack_ != nullptr) {
+        for (size_t i = 0; i < sk_X509_num(root_stack_.get()); i++) {
+          X509* x = sk_X509_value(root_stack_.get(), i);
 #if OPENSSL_VERSION_NUMBER >= 0x10100000L
-        CHECK(X509_up_ref(x));
+          CHECK(X509_up_ref(x));
 #else
-        CRYPTO_add(&x->references, 1, CRYPTO_LOCK_X509);
+          CRYPTO_add(&x->references, 1, CRYPTO_LOCK_X509);
 #endif
+        }
       }
     }
   }
@@ -303,11 +312,14 @@ absl::StatusOr<STACK_OF(X509) *> SpiffeBundle::GetRootStack() {
     return absl::FailedPreconditionError(
         "root_stack_ has not been initialized");
   }
-  return *root_stack_;
+  return root_stack_.get();
 }
 
 absl::Status SpiffeBundle::CreateX509Stack() {
-  root_stack_ = std::make_unique<STACK_OF(X509)*>(sk_X509_new_null());
+  root_stack_.reset(sk_X509_new_null());
+  if (root_stack_ == nullptr) {
+    return absl::ResourceExhaustedError("Failed to allocate X509 stack.");
+  }
   absl::Status status = absl::OkStatus();
   for (const auto& pem_cert : roots_) {
     auto cert = tsi::ParsePemCertificateChain(AddPemBlockWrapping(pem_cert));
@@ -316,14 +328,17 @@ absl::Status SpiffeBundle::CreateX509Stack() {
       break;
     }
     if (cert->size() != 1) {
+      for (X509* x : *cert) {
+        X509_free(x);
+      }
       status = absl::InvalidArgumentError("Got a malformed root certificate.");
       break;
     }
-    sk_X509_push(*root_stack_, (*cert)[0]);
+    sk_X509_push(root_stack_.get(), (*cert)[0]);
   }
   // If there was an error parsing we don't want a partially filled root stack.
   if (!status.ok()) {
-    sk_X509_pop_free(*root_stack_, X509_free);
+    root_stack_.reset();
   }
   return status;
 }
