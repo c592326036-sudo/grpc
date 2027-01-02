@@ -771,8 +771,20 @@ Http2Status Http2ServerTransport::ProcessMetadata() {
         // - If the client sends trailing metadata with a non-OK status, this
         //   case needs to be handled.
         // TODO(akshitpatel) : [PH2][P0] : Verify this.
-        RefCountedPtr<Stream> stream =
-            LookupStream(read_context_.GetStreamId());
+        const uint32_t stream_id = read_context_.GetStreamId();
+        RefCountedPtr<Stream> stream = LookupStream(stream_id);
+        if (GPR_UNLIKELY(stream == nullptr)) {
+          GRPC_HTTP2_SERVER_DLOG
+              << "Http2ServerTransport::ProcessMetadata missing stream for "
+              << "end_stream metadata, stream_id=" << stream_id;
+          read_context_.TakeIncomingMetadataStats();
+          EnqueueResetStreamFromTransportParty(
+              stream_id,
+              Http2ErrorCodeToFrameErrorCode(Http2ErrorCode::kStreamClosed));
+          return Http2Status::Http2StreamError(
+              Http2ErrorCode::kStreamClosed,
+              std::string(RFC9113::kHalfClosedRemoteState));
+        }
         stream->AddIncomingBytes(read_context_.TakeIncomingMetadataStats());
         HandleStreamStateChange(
             *stream, stream->OnTrailingMetadataReceived(std::move(metadata)));
@@ -1717,6 +1729,7 @@ void Http2ServerTransport::HandleStreamStateChange(
     // continuation frame, parse the buffered HEADER/CONTINUATION frames
     if (read_context_.IsWaitingForContinuationFrame() &&
         read_context_.GetStreamId() == stream.GetStreamId()) {
+      read_context_.SetIsDiscardingIncomingStream(true);
       Http2Status result = read_context_.ParseAndDiscardHeaders(
           SliceBuffer(), /*is_end_headers=*/false,
           /*original_status=*/Http2Status::Ok(),
